@@ -1,0 +1,288 @@
+# -*- coding: utf-8 -*-
+r"""
+8번 레시피(허벅지 근력·무릎 보호 코칭) 근거 분석
+버전: v1.0 (2026.12.15.) — 12/14 빠른 확인(길병원정신건강_점검_상관_20261214.xlsx)을 5·6번과 같은 방식으로 정리
+      바뀐 점: ① 측정시기(2025-10-10 전/후) 통제 추가(보행속도 측정 방식 변화) ② S번호 수정(Sheet4)을 길병원 파일에도 적용
+              ③ 결과 파일을 recipe_08\analysis 에 두면 update_recipe_tables 가 읽음 ④ 결론·판정_이유 칸
+
+가설(12/14 Bella 결정, 분석 전에 확정)
+  결과(y) 핵심 4개 : WOMAC 통증(WO_1~5 합), 경직(WO_6~7), 신체기능(WO_8~24), 전체(WO_1~24)  — 클수록 무릎이 불편
+  결과(y) 보조 1개 : 무릎 통증(P_14 오른 무릎·P_23 왼 무릎 중 큰 값, 0~4)
+  예측(x) 5개 : 5회 의자 일어서기(HS_32, 초), TUG(HS_26~28 평균, 초), 10m 보행속도(Motioncore_17, m/s),
+               대퇴사두 최대토크(Cybex QRPT60·QLPT60 평균, 60°/s), 구부리기·쭈그리기(LF_06, 0~5 높을수록 쉬움)
+  참고 1개   : H/Q 비(HQRR60·HQRL60 평균) — 구버전 핵심 변수. 12/14 빠른 확인에서 관계 없어 뺐음. 기록용으로만 계산(판정 BH 에 안 섞음)
+
+묶기 : 길병원 검사일 기준, 센터 값(설문 b·Cybex·모션코어)은 ±90일 안에서 가장 가까운 날
+       (길병원 검사일과 센터 측정일이 같은 날인 경우가 거의 없음 — 12/14 확인, ±14일 20행)
+1인 1행 : 센터 값이 가장 많이 붙은 검사, 같으면 가장 이른 검사
+통계 = 5번과 같음 : 성별·나이·측정시기 통제 Spearman 편상관, 결과변수별 BH 보정(예측 5개 묶음), ◎/○ 판정, (보류) n<30 또는 남 n<20
+
+S번호 : 원본 엑셀은 바꾸지 않고, 이 스크립트 안에서만 snumber_compare.xlsx Sheet4(Snumber → CS Snumber)로 바꿈
+길병원 파일 : '입력파일_수정_20261214' 시트(Bella 수정본: 20200903→20250903, S-99 테스트 행 삭제)가 있으면 그 시트,
+              없으면 '입력파일' 시트를 읽고 같은 수정(날짜 오타·S-99 제외)을 스크립트 안에서 함
+
+준비 (한 번만): pip install pandas openpyxl scipy
+실행: VS Code 에서 Ctrl+F5
+결과: 이 파일과 같은 폴더에 recipe08_결과_YYYYMMDD_HHMM.xlsx
+      시트 ① 결론 ② n표 ③ 판정표 ④ 상세(판정_이유) ⑤ 기준
+※ 이름·연락처 칸(성함 등)은 읽지 않습니다. 결과에는 S번호도 남기지 않습니다.
+"""
+import os, datetime, warnings
+import numpy as np
+import pandas as pd
+from scipy import stats
+warnings.filterwarnings("ignore")
+
+# ===================== 입력 파일 (여기만 바꾸면 됨) =====================
+HERE  = os.path.dirname(os.path.abspath(__file__))
+ROOT  = os.environ.get("PRACTICE_ROOT", r"C:\Users\GC\Desktop\practice")
+INPUT = os.path.join(ROOT, "data_input", "input")
+SURVEY_XLSX  = os.path.join(INPUT, "2.AAL 스마트 홈케어 서비스 검증센터_설문.xlsx")   # 시트 '수기입력'
+MEASURE_XLSX = os.path.join(INPUT, "1.AAL 스마트 홈케어 서비스 검증센터_측정.xlsx")   # output_inbody, output_motioncore, output_cybex
+
+FIX_XLSX     = os.path.join(INPUT, "snumber_compare.xlsx")                            # 시트 Sheet4
+MH_XLSX      = os.path.join(INPUT, "5.길병원_정신건강.xlsx")                           # ← 다른 곳에 있으면 이 줄만 바꿈
+MH_SHEET_FIXED = "입력파일_수정_20261214"
+
+APPLY_FIX = True
+INBODY_FIX = {"S-0124810": "S-0124840"}  # 인바디·모션코어·Cybex 쪽 오타(1·2·5번과 같음)
+WINDOW_DAYS = 90
+GAIT_CHANGE = "2025-10-10"               # 이날 전후 Motioncore_17 측정 방식 변화(5번과 같음) → 측정시기 통제
+# ======================================================================
+
+num = lambda s: pd.to_numeric(s, errors="coerce")
+
+def load_fix():
+    f = pd.read_excel(FIX_XLSX, sheet_name="Sheet4")
+    wrong = f["Snumber"].astype(str).str.strip(); right = f["CS Snumber"].astype(str).str.strip()
+    ok = wrong.str.startswith("S-") & right.str.startswith("S-")
+    return dict(zip(wrong[ok], right[ok]))
+
+# ---------- 길병원 정신건강: WOMAC·무릎 통증 ----------
+def load_mh(fix):
+    sheets = pd.ExcelFile(MH_XLSX).sheet_names
+    sh = MH_SHEET_FIXED if MH_SHEET_FIXED in sheets else "입력파일"
+    WO = [f"WO_{i}" for i in range(1, 25)]
+    use = ["사업단코드번호", "검사일자", "P_14", "P_23"] + WO          # 성함 등은 안 읽음
+    d = pd.read_excel(MH_XLSX, sheet_name=sh, dtype=str, usecols=lambda c: c in use)
+    d["S0"] = d["사업단코드번호"].astype(str).str.strip()
+    d["S"] = d["S0"].map(lambda s: fix.get(s, s)) if APPLY_FIX else d["S0"]
+    raw = d["검사일자"].astype(str).str.strip().str[:8]
+    raw = raw.replace({"20200903": "20250903"})                       # 수정본 시트에선 이미 고쳐져 있음(바뀌는 행 0)
+    d["dt"] = pd.to_datetime(raw, format="%Y%m%d", errors="coerce")
+    d = d[d["S"].str.startswith("S-") & ~d["S"].str.startswith("S-99") & d["dt"].notna()].copy()
+    w = pd.DataFrame({c: num(d[c]) for c in WO}); w = w.where((w >= 0) & (w <= 4))   # 888 결측·13 같은 범위 밖 값 제외
+    d["WOMAC통증"] = w[WO[:5]].sum(axis=1, min_count=5)
+    d["WOMAC경직"] = w[WO[5:7]].sum(axis=1, min_count=2)
+    d["WOMAC기능"] = w[WO[7:]].sum(axis=1, min_count=17)
+    d["WOMAC전체"] = w.sum(axis=1, min_count=24)
+    p = pd.DataFrame({c: num(d[c]) for c in ["P_14", "P_23"]})
+    bad = (p > 4) & (p < 888)                                         # 0~4 범주 대신 VAS 원점수로 들어간 행
+    d["무릎통증"] = p.where((p >= 0) & (p <= 4)).max(axis=1)
+    d.loc[bad.any(axis=1), "무릎통증"] = np.nan
+    print(f"길병원 파일: 시트 '{sh}', 검사 {len(d)}행, {d['S'].nunique()}명, 번호 바뀐 행 {(d['S'] != d['S0']).sum()}")
+    return d
+
+# ---------- 센터 ----------
+def load_center(fix):
+    b = pd.read_excel(SURVEY_XLSX, sheet_name="수기입력")
+    b = b.rename(columns={"코드번호": "Snumber", "방문날짜": "VisitDate"})
+    b["S0"] = b["Snumber"].astype(str).str.strip()
+    b["S"] = b["S0"].map(lambda s: fix.get(s, s)) if APPLY_FIX else b["S0"]
+    b["dt"] = pd.to_datetime(b["VisitDate"], errors="coerce").dt.normalize()
+    b = b[~b["S"].str.startswith("S-99") & b["dt"].notna()].copy()
+    b["5회STS"] = num(b["HS_32"]).where(lambda x: (x >= 1) & (x <= 120))   # 2026-05~06 37행 포함(5번 v1.3과 같음)
+    t = pd.DataFrame({k: num(b[k]) for k in ["HS_26", "HS_27", "HS_28"]})
+    b["TUG"] = t.where((t > 0) & (t <= 120)).mean(axis=1)                  # 999 제외
+    b["LF_06"] = num(b["LF_06"]).where(lambda x: (x >= 0) & (x <= 5))       # '.'·999 제외
+    b["sex_b"] = num(b["GI_01"]).where(lambda x: x.isin([0, 1]))            # 0 남 1 여
+    by = pd.to_datetime(b["GI_02"], errors="coerce").dt.year
+    b["by_b"] = by.where(by > 1910)
+
+    ib = pd.read_excel(MEASURE_XLSX, sheet_name="output_inbody")
+    ib["S"] = ib["Snumber"].astype(str).str.strip().replace(INBODY_FIX)
+    ib["dt"] = pd.to_datetime(ib["VisitDate"], errors="coerce").dt.normalize()
+    ib["sex_i"] = ib["Inbody_3"].map({"M": 0, "F": 1})
+    ib["by_i"] = ib["dt"].dt.year - num(ib["Inbody_4"])
+
+    mc = pd.read_excel(MEASURE_XLSX, sheet_name="output_motioncore")
+    mc["S"] = mc["Snumber"].astype(str).str.strip().replace(INBODY_FIX)
+    mc["dt"] = pd.to_datetime(mc["VisitDate"], errors="coerce").dt.normalize()
+    mc["보행속도"] = num(mc["Motioncore_17"]).where(lambda x: (x > 0.1) & (x < 3))
+    mc = mc.groupby(["S", "dt"], as_index=False)["보행속도"].mean()
+
+    cy = pd.read_excel(MEASURE_XLSX, sheet_name="output_cybex")
+    cy["S"] = cy["Snumber"].astype(str).str.strip().replace(INBODY_FIX)
+    cy["dt"] = pd.to_datetime(cy["VisitDate"], errors="coerce").dt.normalize()
+    q = pd.DataFrame({k: num(cy[k]) for k in ["QRPT60", "QLPT60"]}); cy["대퇴사두토크"] = q.where(q > 0).mean(axis=1)
+    h = pd.DataFrame({k: num(cy[k]) for k in ["HQRR60", "HQRL60"]}); cy["HQ비"] = h.where(h > 0).mean(axis=1)
+    cy = cy.groupby(["S", "dt"], as_index=False)[["대퇴사두토크", "HQ비"]].mean()
+
+    sex = ib.dropna(subset=["sex_i"]).groupby("S")["sex_i"].first().combine_first(
+          b.dropna(subset=["sex_b"]).groupby("S")["sex_b"].first())
+    byear = ib.dropna(subset=["by_i"]).groupby("S")["by_i"].median().combine_first(
+            b.dropna(subset=["by_b"]).groupby("S")["by_b"].median())
+    return b, mc, cy, sex, byear
+
+def attach(mh, tab, cols):
+    """길병원 검사마다 ±WINDOW_DAYS 안에서 가장 가까운 센터 값"""
+    gs = {s: g for s, g in tab.groupby("S")}
+    for c in cols: mh[c] = np.nan
+    for i, (s, dt) in zip(mh.index, zip(mh["S"], mh["dt"])):
+        g = gs.get(s)
+        if g is None: continue
+        for c in cols:
+            hh = g.dropna(subset=[c])
+            if len(hh):
+                dd = (hh["dt"] - dt).abs()
+                if dd.min() <= pd.Timedelta(days=WINDOW_DAYS): mh.at[i, c] = hh.loc[dd.idxmin(), c]
+    return mh
+
+def partial_spearman(r, covs=("sex", "age", "period")):
+    covs = list(covs)
+    R = r[["x", "y"] + covs].rank()
+    Z = np.column_stack([np.ones(len(R))] + [R[c] for c in covs])
+    res = lambda v: v - Z @ np.linalg.lstsq(Z, v, rcond=None)[0]
+    rho = np.corrcoef(res(R["x"].values), res(R["y"].values))[0, 1]
+    df = len(R) - 2 - len(covs)
+    t = rho * np.sqrt(df / (1 - rho ** 2)); p = 2 * stats.t.sf(abs(t), df)
+    return rho, p
+
+def bh(p):
+    p = np.asarray(p, float); m = len(p); o = np.argsort(p); q = np.empty(m); prev = 1.0
+    for i in range(m - 1, -1, -1):
+        prev = min(prev, p[o[i]] * m / (i + 1)); q[o[i]] = prev
+    return q
+
+def main():
+    fix = load_fix() if APPLY_FIX else {}
+    mh = load_mh(fix)
+    b, mc, cy, sex, byear = load_center(fix)
+    mh = attach(mh, b, ["5회STS", "TUG", "LF_06"]); mh = attach(mh, mc, ["보행속도"]); mh = attach(mh, cy, ["대퇴사두토크", "HQ비"])
+    mh["sex"] = mh["S"].map(sex); mh["age"] = mh["dt"].dt.year - mh["S"].map(byear)
+    mh["period"] = (mh["dt"] >= pd.Timestamp(GAIT_CHANGE)).astype(int)
+    CEN = ["5회STS", "TUG", "보행속도", "대퇴사두토크", "LF_06"]
+    mh["n센터"] = mh[CEN].notna().sum(axis=1)
+
+    X = {"5회 의자 일어서기(HS_32)": "5회STS", "TUG(HS_26~28 평균)": "TUG", "10m 보행속도(Motioncore_17)": "보행속도",
+         "대퇴사두 최대토크(QRPT60·QLPT60)": "대퇴사두토크", "구부리기·쭈그리기(LF_06)": "LF_06"}
+    XREF = {"H/Q 비(HQRR60·HQRL60)": "HQ비"}
+    Y = {("핵심", "WOMAC 통증(WO_1~5)"): "WOMAC통증", ("핵심", "WOMAC 경직(WO_6~7)"): "WOMAC경직",
+         ("핵심", "WOMAC 신체기능(WO_8~24)"): "WOMAC기능", ("핵심", "WOMAC 전체(WO_1~24)"): "WOMAC전체",
+         ("보조", "무릎 통증(P_14·P_23 큰 값)"): "무릎통증"}
+    XBAD = {"5회STS": 1, "TUG": 1, "보행속도": -1, "대퇴사두토크": -1, "LF_06": -1, "HQ비": 0}   # +1 = 클수록 나쁨, 0 = 방향 가설 없음
+    YBAD = {c: 1 for c in Y.values()}                                                         # WOMAC·통증은 클수록 나쁨
+    XWORD = {"5회STS": "의자 일어서기가 느릴수록", "TUG": "TUG가 길수록", "보행속도": "걸음이 느릴수록",
+             "대퇴사두토크": "허벅지 앞 근력(대퇴사두)이 약할수록", "LF_06": "구부리기·쭈그리기가 어려울수록", "HQ비": "H/Q 비가 낮을수록"}
+    YWORD = {"WOMAC통증": "WOMAC 통증", "WOMAC경직": "WOMAC 경직", "WOMAC기능": "WOMAC 신체기능(어려움)",
+             "WOMAC전체": "WOMAC 전체", "무릎통증": "무릎 통증"}
+
+    def one(xname, xc, blk, yname, yc, group):
+        r = mh[["S", "dt", "n센터", xc, yc, "sex", "age", "period"]].dropna().rename(columns={xc: "x", yc: "y"})
+        r = r.sort_values(["n센터", "dt"], ascending=[False, True]).drop_duplicates("S")   # 1인 1행
+        yr = r["dt"].dt.year
+        row = dict(묶음=group, 블록=blk, 결과=yname, 예측=xname, xc=xc, yc=yc, n=len(r),
+                   n_2025=int((yr == 2025).sum()), n_2026=int((yr == 2026).sum()),
+                   남=int((r.sex == 0).sum()), 여=int((r.sex == 1).sum()),
+                   x_중앙=r.x.median() if len(r) else np.nan, y_중앙=r.y.median() if len(r) else np.nan)
+        if len(r) >= 10 and r.x.nunique() > 1 and r.y.nunique() > 1:
+            rho, p = partial_spearman(r); row.update(편상관ρ=rho, p=p, 단순ρ=stats.spearmanr(r.x, r.y)[0])
+            for sx, lab in [(0, "남"), (1, "여")]:
+                q = r[r.sex == sx]
+                if len(q) >= 5 and q.x.nunique() > 1 and q.y.nunique() > 1:
+                    rr = stats.spearmanr(q.x, q.y); row[lab + "ρ"], row[lab + "p"] = rr[0], rr[1]
+        return row
+
+    rows = []
+    for (blk, yname), yc in Y.items():
+        f = pd.DataFrame([one(xn, xc, blk, yname, yc, "A 센터 수행·근력 × 길병원 무릎") for xn, xc in X.items()])
+        if "p" in f and f["p"].notna().any():
+            m = f["p"].notna(); f.loc[m, "보정후p"] = bh(f.loc[m, "p"])
+        rows.append(f)
+    f = pd.DataFrame([one(xn, xc, "참고", yname, yc, "C 참고(구버전 H/Q 비)") for (blk, yname), yc in Y.items() for xn, xc in XREF.items()])
+    if "p" in f and f["p"].notna().any():
+        m = f["p"].notna(); f.loc[m, "보정후p"] = bh(f.loc[m, "p"])
+    rows.append(f)
+
+    V = pd.concat(rows, ignore_index=True)
+    for c in ["편상관ρ", "p", "보정후p", "단순ρ", "남ρ", "남p", "여ρ", "여p"]:
+        if c not in V: V[c] = np.nan
+
+    def judge(r):
+        if pd.isna(r.p): return "제외(n<10)"
+        if r.보정후p < .05: j = "◎"
+        elif r.p < .05: j = "○"
+        elif (r.여p < .05) or (r.남p < .05): j = "여" if r.여p < .05 else "남"
+        else: return "-"
+        if r.n < 30 or (j == "남" and r.남 < 20): j += " (보류)"
+        return j
+    def size(rho):
+        if pd.isna(rho): return ""
+        a = abs(rho); return "거의 없음" if a < .1 else "약함" if a < .3 else "중간" if a < .5 else "강함"
+    V["판정"] = V.apply(judge, axis=1)
+    V["판정ρ"] = V.apply(lambda r: r.여ρ if r.판정[:1] == "여" else r.남ρ if r.판정[:1] == "남" else r.편상관ρ, axis=1)
+    def direction(r):
+        if pd.isna(r.판정ρ): return ""
+        e = XBAD[r.xc] * YBAD[r.yc]
+        return "가설 없음" if e == 0 else ("맞음" if np.sign(r.판정ρ) == e else "반대")
+    V["방향"] = V.apply(direction, axis=1)
+    V["크기"] = V["판정ρ"].apply(size)
+    def reason(r):
+        if pd.isna(r.p): return f"n {r.n} < 10 → 계산 안 함"
+        f3 = lambda v: "-" if pd.isna(v) else f"{v:.3f}"
+        base = f"편상관 ρ {r.편상관ρ:.2f}, p {f3(r.p)}, 보정후p {f3(r.보정후p)}"
+        j = r.판정[:1]
+        if j == "◎": t = "보정후p < .05 → ◎"
+        elif j == "○": t = "p < .05 이지만 보정후p ≥ .05 → ○"
+        elif j in ("여", "남"): t = f"전체 p ≥ .05, {j}성만 p {f3(getattr(r, j + 'p'))} < .05 ({j} ρ {getattr(r, j + 'ρ'):.2f}) → {j}"
+        else: t = "p ≥ .05, 성별로 나눠도 p ≥ .05 → 관계 없음(-)"
+        if "보류" in r.판정: t += (f" / n {r.n} < 30 → (보류)" if r.n < 30 else f" / 남성 {r.남}명 < 20 → (보류)")
+        if j in ("◎", "○", "여", "남") and XBAD[r.xc] != 0:
+            t += f" / 방향 {r.방향}(가설 부호 {'+' if XBAD[r.xc] * YBAD[r.yc] > 0 else '−'})"
+        return base + " | " + t
+    V["판정_이유"] = V.apply(reason, axis=1)
+    V["근거로_쓸수있음"] = np.where(V["묶음"].str.startswith("C"), "참고(판정 안 씀)",
+                           np.where(V["판정"].str[:1].isin(["◎", "○", "여", "남"]) & ~V["판정"].str.contains("보류") & (V["방향"] == "맞음"),
+                                    np.where(V["판정"].str[:1].isin(["◎", "○"]), "예", "예(한 성별)"), "아니오"))
+    V["레시피_사용"] = ""
+
+    C = []
+    for r in V.itertuples(index=False):
+        if pd.isna(r.판정ρ): continue
+        if r.판정[:1] in ("◎", "○", "여", "남") and r.방향 in ("맞음", "반대"):
+            who = {"여": "여성만 ", "남": "남성만 "}.get(r.판정[:1], "")
+            line = f"{who}{XWORD[r.xc]} {YWORD[r.yc]} 점수가 " + ("높다" if r.방향 == "맞음" else "낮다 (가설과 반대)")
+        else:
+            line = f"{r.예측.split('(')[0].strip()} ↔ {r.결과.split('(')[0].strip()}: 관계 없음(유의하지 않음)"
+        C.append(dict(묶음=r.묶음, 블록=r.블록, 결론=line, ρ=round(r.판정ρ, 2), 크기=r.크기, 판정=r.판정, n=r.n,
+                      근거로_쓸수있음=r.근거로_쓸수있음, 레시피_사용=""))
+    C = pd.DataFrame(C)
+    C = pd.concat([C, pd.DataFrame([{"결론": "읽는 법: ρ = 성별·나이·측정시기를 뺀 순위 편상관. |ρ| 0.1 미만 거의 없음 / 0.1~0.3 약함 / 0.3~0.5 중간 / 0.5 이상 강함. "
+                                           "◎ 보정 후 유의, ○ 보정 전만 유의, 여·남 = 그 성별에서만 p<.05(ρ도 그 성별 값), (보류) n<30 또는 남 n<20. 방향이 반대인 줄은 근거로 쓰지 않음. C 줄(H/Q 비)은 기록용"}])], ignore_index=True)
+
+    N = V[["묶음", "블록", "결과", "예측", "n", "n_2025", "n_2026", "남", "여", "x_중앙", "y_중앙"]]
+    T = V.pivot_table(index=["묶음", "예측"], columns="결과", values="판정", aggfunc="first").reset_index()
+    D = V.drop(columns=["xc", "yc"])
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+    out = os.path.join(HERE, f"recipe08_결과_{stamp}.xlsx")
+    with pd.ExcelWriter(out) as w:
+        C.to_excel(w, sheet_name="결론", index=False)
+        N.round(2).to_excel(w, sheet_name="n표", index=False)
+        T.to_excel(w, sheet_name="판정표", index=False)
+        D.round(4).to_excel(w, sheet_name="상세", index=False)
+        pd.DataFrame({"기준": [
+            "y: WOMAC = 길병원 정신건강 WO_1~24(0~4, 888 결측·범위 밖 제외), 통증 1~5 / 경직 6~7 / 신체기능 8~24 / 전체 1~24 합(문항이 하나라도 비면 그 합은 빈칸). 무릎 통증 = P_14·P_23 중 큰 값(0~4, VAS 원점수로 들어간 행 제외)",
+            "x: 5회 STS = HS_32(1~120초, 2026-05~06 포함) / TUG = HS_26~28 평균(0~120초, 999 제외) / 보행속도 = Motioncore_17(0.1~3 m/s) / 대퇴사두 = Cybex QRPT60·QLPT60 평균 / LF_06 = 0~5(높을수록 쉬움) / 참고 H/Q = HQRR60·HQRL60 평균",
+            f"묶기: 길병원 검사일 ±{WINDOW_DAYS}일 안에서 가장 가까운 센터 값. 1인 1행 = 센터 값이 가장 많이 붙은 검사(같으면 가장 이른 검사)",
+            "통계: 성별·나이·측정시기 순위 통제 Spearman 편상관(df=n−5), 결과변수별 BH 보정(예측 5개 묶음, H/Q 는 따로). ◎ 보정 후 p<.05 / ○ 보정 전만 / 여·남 한쪽 성별만 / (보류) n<30 또는 남 n<20 (인수인계서 ① 5장)",
+            f"측정시기: {GAIT_CHANGE} 전/후(길병원 검사일 기준). 같은 사람 75명 Motioncore_17 중앙 0.90→1.21 m/s → 측정 방식 변화(벽촌 문서) — 5번과 같은 통제",
+            "가설은 12/14 Bella 결정으로 분석 전에 확정(H/Q 비 제외, 결과 WOMAC). 12/14 빠른 확인(성별·나이만 통제, ±30일 민감도 포함)은 길병원정신건강_점검_상관_20261214.xlsx",
+            "한계: 길병원 검사일과 센터 측정일이 같은 날인 경우가 거의 없어 ±90일로 묶음. 남성 적음(약 19명) → 성별 나눈 값은 참고만",
+            f"번호 수정: {'적용' if APPLY_FIX else '안 함'} — snumber_compare.xlsx Sheet4 를 설문·길병원 번호에 적용(원래 값 기준 한 번에), 원본 파일은 바꾸지 않음. 인바디·모션코어·Cybex {INBODY_FIX}"]}
+        ).to_excel(w, sheet_name="기준", index=False)
+    print("\n=== 판정 ==="); print(V[["블록", "결과", "예측", "n", "편상관ρ", "크기", "방향", "p", "보정후p", "판정"]].round(3).to_string(index=False))
+    print(f"\n저장: {out}")
+
+if __name__ == "__main__":
+    main()
